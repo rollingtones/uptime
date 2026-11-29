@@ -1,0 +1,87 @@
+# Outside check of hiremarlow.com, replacing DigitalOcean's uptime check "Marlow web + DB"
+# (DigitalOcean is being closed). Runs from GitHub's machines, not the server, so it still reports
+# when the server itself is down.
+#
+# Fails, and GitHub emails the repository owner, when:
+#   - https://www.hiremarlow.com/api/health?deep=1 (web + database) does not answer 200 for about a
+#     minute (3 tries, 30 s apart; DigitalOcean alerted after 2 minutes down), or
+#   - the certificate has fewer than 14 days left (DigitalOcean's SSL-expiry alert).
+# Email: GitHub settings -> Notifications -> Actions -> "Only notify for failed workflows" (default on).
+#
+# GitHub pauses scheduled workflows in public repositories after 60 days without activity, so the
+# keepalive job records the last good check in STATUS.md once a week.
+name: Uptime
+
+on:
+  schedule:
+    - cron: "*/5 * * * *"
+  workflow_dispatch:
+    inputs:
+      test_failure:
+        description: "Fail on purpose, to check the alert email arrives"
+        type: boolean
+        default: false
+
+permissions: {}
+
+concurrency:
+  group: uptime
+  cancel-in-progress: false
+
+jobs:
+  hiremarlow:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Test alert (manual runs only)
+        if: inputs.test_failure
+        run: |
+          echo "::error title=Test alert::This run failed on purpose to test the uptime alert email. hiremarlow.com is fine."
+          exit 1
+
+      - name: Web + database answer (deep health)
+        run: |
+          url="https://www.hiremarlow.com/api/health?deep=1"
+          code=000
+          for i in 1 2 3; do
+            code=$(curl -s -o body.txt -w '%{http_code}' -m 20 -H 'Cache-Control: no-cache' "$url" || true)
+            if [ "$code" = 200 ]; then echo "OK ($code) on try $i"; break; fi
+            echo "try $i: HTTP $code"
+            [ "$i" -lt 3 ] && sleep 30
+          done
+          if [ "$code" != 200 ]; then
+            echo "::error title=hiremarlow.com is down::$url answered $code for about a minute"
+            head -c 400 body.txt || true
+            exit 1
+          fi
+
+      - name: Certificate has 14+ days left
+        run: |
+          host=www.hiremarlow.com
+          end=$(echo | openssl s_client -servername "$host" -connect "$host:443" 2>/dev/null | openssl x509 -noout -enddate | cut -d= -f2)
+          left=$(( ($(date -d "$end" +%s) - $(date +%s)) / 86400 ))
+          echo "certificate for $host ends $end ($left days left)"
+          if [ "$left" -lt 14 ]; then
+            echo "::error title=hiremarlow.com certificate expiring::$left days left (ends $end)"
+            exit 1
+          fi
+
+  keepalive:
+    if: github.event_name == 'schedule' && github.event.schedule == '*/5 * * * *'
+    needs: hiremarlow
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - name: Weekly STATUS.md update (keeps the schedule enabled)
+        run: |
+          last=$(sed -n 's/^Last weekly check: //p' STATUS.md 2>/dev/null | cut -c1-10)
+          week_ago=$(date -u -d '7 days ago' +%F)
+          if [ -n "$last" ] && [ "$last" \> "$week_ago" ]; then echo "updated $last; nothing to do"; exit 0; fi
+          printf 'hiremarlow.com uptime check\n\nLast weekly check: %s (healthy)\n' "$(date -u +%FT%TZ)" > STATUS.md
+          git config user.name "uptime-keepalive"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add STATUS.md
+          git commit -m "Weekly keepalive" && git push
